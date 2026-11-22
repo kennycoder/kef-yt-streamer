@@ -32,6 +32,29 @@ class KefPlayer extends Player {
     this.consecutivePollErrors = 0;
     this.consecutiveStopped = 0;
     this.playStartTime = 0;
+    this.playSessionId = 0;
+    this.hasSyncedPlaybackState = false;
+    this.lastStateSyncTime = 0;
+    this.isAdvancing = false;
+
+    if (this.streamServer) {
+      this.streamServer.on('metadata', ({ videoId, meta }) => {
+        if (
+          this.isPlaying &&
+          this.currentVideo &&
+          this.currentVideo.id === videoId &&
+          meta &&
+          meta.duration > 0 &&
+          this.currentDuration !== meta.duration
+        ) {
+          this.currentDuration = meta.duration;
+          if (this.status === Constants.PLAYER_STATUSES.PLAYING) {
+            this.lastStateSyncTime = Date.now();
+            this.notifyExternalStateChange().catch(() => { });
+          }
+        }
+      });
+    }
   }
 
   setServerHost(host) {
@@ -39,12 +62,17 @@ class KefPlayer extends Player {
   }
 
   async doPlay(video, position = 0) {
+    const sessionId = ++this.playSessionId;
     try {
       // 1. Immediately stop any active polling to prevent false "speaker stopped" during seek/load
       this.stopPolling();
       this.isPlaying = false;
+      this.isAdvancing = false;
+      this.hasSyncedPlaybackState = false;
+      this.lastStateSyncTime = 0;
 
       this.currentVideo = video;
+      this.currentDuration = 0;
       this.streamStartPosition = position;
       this.currentPosition = position;
       this.consecutiveStopped = 0;
@@ -59,7 +87,14 @@ class KefPlayer extends Player {
       // 1. Fetch track metadata
       let meta = null;
       if (this.streamServer) {
-        meta = await this.streamServer.fetchVideoMeta(video.id).catch(() => null);
+        meta = await this.streamServer.fetchVideoMeta(video.id).catch((err) => {
+          console.warn(`[KEF Player] Metadata fetch failed for ${video.id}: ${err.message}`);
+          return null;
+        });
+      }
+
+      if (sessionId !== this.playSessionId) {
+        return false;
       }
 
       const title = meta ? meta.title : `YouTube Track (${video.id})`;
@@ -79,7 +114,13 @@ class KefPlayer extends Player {
 
       // 3. Send UPnP commands to KEF LSX
       await this.kef.setAVTransportURI(streamUrl, didl);
+      if (sessionId !== this.playSessionId) {
+        return false;
+      }
       await this.kef.play();
+      if (sessionId !== this.playSessionId) {
+        return false;
+      }
 
       this.isPlaying = true;
       this.consecutivePollErrors = 0;
@@ -87,27 +128,44 @@ class KefPlayer extends Player {
 
       // 4. Wait for audio to actively start streaming and KEF to enter PLAYING state
       // (Keeps YouTube Music in native LOADING spinner at 0:00 until audio actually starts)
-      await this.waitForPlaybackStart(6000);
+      await this.waitForPlaybackStart(6000, sessionId);
+      if (sessionId !== this.playSessionId) {
+        return false;
+      }
+
+      // If metadata fetch failed earlier, pick up cached metadata that StreamServer may have fetched
+      if (this.currentDuration === 0 && this.streamServer) {
+        const cached = this.streamServer.getCachedMeta(video.id);
+        if (cached && cached.duration > 0) {
+          this.currentDuration = cached.duration;
+        }
+      }
 
       this.playStartTime = Date.now();
       this.playbackStartTime = Date.now();
+      this.lastStateSyncTime = Date.now();
       this.startPolling();
 
       return true;
     } catch (err) {
       console.error('[KEF Player] Play error:', err.message);
-      this.isPlaying = false;
-      this.stopPolling();
+      if (sessionId === this.playSessionId) {
+        this.isPlaying = false;
+        this.stopPolling();
+      }
       return false;
     }
   }
 
-  async waitForPlaybackStart(timeoutMs = 6000) {
+  async waitForPlaybackStart(timeoutMs = 6000, sessionId = this.playSessionId) {
     const startTime = Date.now();
 
     // 1. Wait for streamServer to start pumping audio chunks
     if (this.streamServer) {
       await this.streamServer.waitForStreaming(timeoutMs);
+    }
+    if (sessionId !== this.playSessionId) {
+      return false;
     }
 
     // 2. Poll KEF speaker state until it transitions to PLAYING
@@ -115,6 +173,9 @@ class KefPlayer extends Player {
     const speakerWaitStart = Date.now();
 
     while (Date.now() - speakerWaitStart < remainingTime) {
+      if (sessionId !== this.playSessionId) {
+        return false;
+      }
       try {
         const info = await this.kef.getTransportInfo();
         if (info && info.state === 'PLAYING') {
@@ -128,6 +189,7 @@ class KefPlayer extends Player {
   }
 
   async doPause() {
+    this.playSessionId++;
     try {
       console.log('[KEF Player] Pausing playback...');
       this.isPlaying = false;
@@ -170,6 +232,7 @@ class KefPlayer extends Player {
   }
 
   async doStop() {
+    this.playSessionId++;
     try {
       console.log('[KEF Player] Stopping playback...');
       this.stopPolling();
@@ -179,6 +242,9 @@ class KefPlayer extends Player {
         this.streamServer.resetStreamEnded();
       }
       this.isPlaying = false;
+      this.isAdvancing = false;
+      this.hasSyncedPlaybackState = false;
+      this.currentDuration = 0;
       this.currentPosition = 0;
       this.streamStartPosition = 0;
       this.playbackStartTime = 0;
@@ -315,7 +381,17 @@ class KefPlayer extends Player {
     this.consecutivePollErrors = 0;
 
     // Track stream/playback status
-    const streamEnded = this.streamServer ? this.streamServer.hasStreamEnded() : false;
+    const currentVideoId = this.currentVideo ? this.currentVideo.id : null;
+    const streamEnded = this.streamServer ? this.streamServer.hasStreamEnded(currentVideoId) : false;
+
+    let durationDiscovered = false;
+    if (this.currentDuration === 0 && this.streamServer && currentVideoId) {
+      const cached = this.streamServer.getCachedMeta(currentVideoId);
+      if (cached && cached.duration > 0) {
+        this.currentDuration = cached.duration;
+        durationDiscovered = true;
+      }
+    }
 
     // Position tracking: query speaker position if PLAYING, fallback to wall clock
     if (info && info.state === 'PLAYING') {
@@ -324,8 +400,13 @@ class KefPlayer extends Player {
       let speakerPos = null;
       try {
         const pos = await this.kef.getPositionInfo();
-        if (pos && typeof pos.position === 'number' && pos.position > 0) {
+        const uriMatches = !pos?.uri || !currentVideoId || pos.uri.includes(currentVideoId);
+        if (uriMatches && pos && typeof pos.position === 'number' && pos.position > 0) {
           speakerPos = pos.position;
+        }
+        if (uriMatches && this.currentDuration === 0 && pos && typeof pos.duration === 'number' && pos.duration > 0) {
+          this.currentDuration = pos.duration;
+          durationDiscovered = true;
         }
       } catch (e) {
         // Safe to ignore: getPositionInfo can fail on chunked streams
@@ -345,24 +426,28 @@ class KefPlayer extends Player {
         this.currentPosition = Math.min(this.currentPosition, this.currentDuration);
       }
 
+      // Periodically sync playback position & duration to YouTube Music senders
+      // so the Android app never hangs at 0:00 or loses sync with elapsed time
+      if (this.status === Constants.PLAYER_STATUSES.PLAYING) {
+        const now = Date.now();
+        const shouldInitialSync = !this.hasSyncedPlaybackState && this.currentPosition > 0;
+        const shouldPeriodicSync = this.hasSyncedPlaybackState && (now - this.lastStateSyncTime >= 15000);
+        if (shouldInitialSync || durationDiscovered || shouldPeriodicSync) {
+          this.hasSyncedPlaybackState = true;
+          this.lastStateSyncTime = now;
+          this.notifyExternalStateChange().catch(() => { });
+        }
+      }
+
       // Check if track duration + buffer has completed while still reporting PLAYING
-      if (this.currentDuration > 0 && this.currentPosition >= this.currentDuration && streamEnded) {
-        console.log('[KEF Player] Track stream finished and duration reached. Advancing to next track in queue...');
-        this.isPlaying = false;
-        this.stopPolling();
-        if (this.streamServer) {
-          this.streamServer.stopStream();
-          this.streamServer.resetStreamEnded();
-        }
-        try {
-          const advanced = await this.next();
-          if (!advanced) {
-            console.log('[KEF Player] End of queue reached or no next video available.');
-          }
-        } catch (nextErr) {
-          console.error('[KEF Player] Error advancing to next track:', nextErr.message);
-          await this.stop().catch(() => {});
-        }
+      const effectiveElapsed = ((Date.now() - this.playStartTime) / 1000) + this.streamStartPosition;
+      if (
+        this.currentDuration > 0 &&
+        this.currentPosition >= this.currentDuration &&
+        effectiveElapsed >= this.currentDuration + 2 &&
+        streamEnded
+      ) {
+        await this.advanceToNextTrack('stream finished and duration reached');
         return;
       }
     }
@@ -376,22 +461,7 @@ class KefPlayer extends Player {
       const isTrackEnd = streamEnded || reachedDuration || reachedTime;
 
       if (isTrackEnd) {
-        console.log(`[KEF Player] Track finished (${streamEnded ? 'stream ended' : 'duration reached'}). Advancing to next track in queue...`);
-        this.isPlaying = false;
-        this.stopPolling();
-        if (this.streamServer) {
-          this.streamServer.stopStream();
-          this.streamServer.resetStreamEnded();
-        }
-        try {
-          const advanced = await this.next();
-          if (!advanced) {
-            console.log('[KEF Player] End of queue reached or no next video available.');
-          }
-        } catch (nextErr) {
-          console.error('[KEF Player] Error advancing to next track:', nextErr.message);
-          await this.stop().catch(() => {});
-        }
+        await this.advanceToNextTrack(streamEnded ? 'stream ended' : 'duration reached');
         return;
       } else if (this.autoStopOnSpeakerOff && Date.now() - this.playStartTime > 5000) {
         // Speaker is STOPPED during middle of track - require 3 consecutive checks (3s) to avoid buffering race
@@ -417,6 +487,38 @@ class KefPlayer extends Player {
       await this.pause();
     } else if (info && info.state === 'TRANSITIONING') {
       this.consecutiveStopped = 0;
+    }
+  }
+
+  async advanceToNextTrack(reason = 'track finished') {
+    if (this.isAdvancing) return;
+    this.isAdvancing = true;
+
+    console.log(`[KEF Player] Track finished (${reason}). Advancing to next track in queue...`);
+    this.isPlaying = false;
+    this.stopPolling();
+    if (this.streamServer) {
+      this.streamServer.stopStream();
+      this.streamServer.resetStreamEnded();
+    }
+
+    try {
+      // If the queue is mid-update, wait briefly so Player.next() does not ignore the call
+      let waitMs = 0;
+      while (this.queue && this.queue.isUpdating && waitMs < 3000) {
+        await new Promise(resolve => setTimeout(resolve, 200));
+        waitMs += 200;
+      }
+
+      const advanced = await this.next();
+      if (!advanced) {
+        console.log('[KEF Player] End of queue reached or no next video available.');
+      }
+    } catch (nextErr) {
+      console.error('[KEF Player] Error advancing to next track:', nextErr.message);
+      await this.stop().catch(() => { });
+    } finally {
+      this.isAdvancing = false;
     }
   }
 

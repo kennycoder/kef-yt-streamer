@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   kef-yt-cast-bridge:
     container_name: kef-yt-cast-bridge

@@ -19,15 +19,31 @@ class StreamServer extends EventEmitter {
     this.currentResponse = null;
     this.isCurrentlyStreaming = false;
     this.streamCompleted = false;
+    this.streamCompletedVideoId = null;
     this.metaCache = new Map();
+    this.metaInFlight = new Map();
   }
 
-  hasStreamEnded() {
-    return this.streamCompleted;
+  hasStreamEnded(videoId = null) {
+    if (!this.streamCompleted) return false;
+    if (videoId && this.streamCompletedVideoId && this.streamCompletedVideoId !== videoId) {
+      return false;
+    }
+    return true;
   }
 
   resetStreamEnded() {
     this.streamCompleted = false;
+    this.streamCompletedVideoId = null;
+  }
+
+  getCachedMeta(videoId) {
+    if (!videoId || !this.metaCache.has(videoId)) return null;
+    const cached = this.metaCache.get(videoId);
+    if (cached && Date.now() - cached.timestamp < 2 * 3600 * 1000) {
+      return cached.meta;
+    }
+    return null;
   }
 
   start() {
@@ -109,14 +125,16 @@ class StreamServer extends EventEmitter {
   }
 
   async fetchVideoMeta(videoId) {
-    if (this.metaCache.has(videoId)) {
-      const cached = this.metaCache.get(videoId);
-      if (cached && Date.now() - cached.timestamp < 2 * 3600 * 1000) {
-        return cached.meta;
-      }
+    const cachedMeta = this.getCachedMeta(videoId);
+    if (cachedMeta) {
+      return cachedMeta;
     }
 
-    return new Promise((resolve, reject) => {
+    if (this.metaInFlight.has(videoId)) {
+      return this.metaInFlight.get(videoId);
+    }
+
+    const promise = new Promise((resolve, reject) => {
       const args = [
         '-j',
         '--no-playlist',
@@ -125,7 +143,7 @@ class StreamServer extends EventEmitter {
         `https://www.youtube.com/watch?v=${videoId}`
       ];
 
-      execFile(this.ytdlpPath, args, { timeout: 15000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
+      execFile(this.ytdlpPath, args, { timeout: 20000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
         if (err) return reject(err);
         try {
           const data = JSON.parse(stdout);
@@ -146,12 +164,18 @@ class StreamServer extends EventEmitter {
             httpHeaders
           };
           this.metaCache.set(videoId, { meta, timestamp: Date.now() });
+          this.emit('metadata', { videoId, meta });
           resolve(meta);
         } catch (e) {
           reject(e);
         }
       });
+    }).finally(() => {
+      this.metaInFlight.delete(videoId);
     });
+
+    this.metaInFlight.set(videoId, promise);
+    return promise;
   }
 
   async handleRequest(req, res) {
@@ -179,7 +203,7 @@ class StreamServer extends EventEmitter {
 
         // Terminate any previous active stream cleanly
         this.stopStream();
-        this.streamCompleted = false;
+        this.resetStreamEnded();
         this.currentResponse = res;
 
         console.log(`[StreamServer] Streaming "${meta.title}" (${meta.artist}) to speaker...`);
@@ -312,8 +336,9 @@ class StreamServer extends EventEmitter {
 
         req.on('close', cleanup);
         ffmpeg.on('close', (code, signal) => {
-          if (code === 0 && !signal) {
+          if (this.currentFfmpegProc === ffmpeg && code === 0 && !signal) {
             this.streamCompleted = true;
+            this.streamCompletedVideoId = videoId;
             console.log(`[StreamServer] Stream for "${meta.title}" finished sending to speaker (EOF).`);
             this.emit('streamEnded', { videoId });
           }

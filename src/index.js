@@ -7,6 +7,7 @@
 
 const os = require('os');
 const fs = require('fs');
+const net = require('net');
 const path = require('path');
 const dgram = require('dgram');
 const { spawnSync } = require('child_process');
@@ -25,23 +26,33 @@ function parseBool(val, defaultVal = true) {
 // Custom PlaylistRequestHandler to bypass youtubei.js decipher errors
 class SimplePlaylistRequestHandler extends PlaylistRequestHandler {
   async getPreviousNextVideos(target, playlist) {
-    const videoIds = (playlist && playlist.videoIds) ? playlist.videoIds : [];
+    const videoIds = (playlist && Array.isArray(playlist.videoIds)) ? playlist.videoIds : [];
     let currentIndex = target?.context?.index;
-    if (typeof currentIndex !== 'number' || isNaN(currentIndex) || currentIndex < 0) {
+
+    // Validate index against actual videoIds array to avoid jumping to wrong tracks
+    // or prematurely hitting end-of-queue when playlist is windowed/reordered
+    if (
+      typeof currentIndex !== 'number' ||
+      isNaN(currentIndex) ||
+      currentIndex < 0 ||
+      currentIndex >= videoIds.length ||
+      videoIds[currentIndex] !== target.id
+    ) {
       currentIndex = videoIds.indexOf(target.id);
     }
 
     const playlistId = playlist?.id || target?.context?.playlistId || null;
     const client = target?.client;
     const params = target?.context?.params;
-    const ctt = target?.context?.ctt;
 
-    // Ensure target itself has a valid context object
+    // Ensure target itself has a valid context object synced with videoIds
     if (!target.context) {
       target.context = {};
     }
-    if (typeof target.context.index !== 'number' || isNaN(target.context.index) || target.context.index < 0) {
-      target.context.index = currentIndex >= 0 ? currentIndex : 0;
+    if (currentIndex >= 0) {
+      target.context.index = currentIndex;
+    } else if (typeof target.context.index !== 'number' || isNaN(target.context.index) || target.context.index < 0) {
+      target.context.index = 0;
     }
     if (!target.context.playlistId && playlistId) {
       target.context.playlistId = playlistId;
@@ -57,8 +68,7 @@ class SimplePlaylistRequestHandler extends PlaylistRequestHandler {
         context: {
           playlistId,
           index: currentIndex - 1,
-          ...(params ? { params } : {}),
-          ...(ctt ? { ctt } : {})
+          ...(params ? { params } : {})
         }
       };
     }
@@ -70,8 +80,7 @@ class SimplePlaylistRequestHandler extends PlaylistRequestHandler {
         context: {
           playlistId,
           index: currentIndex + 1,
-          ...(params ? { params } : {}),
-          ...(ctt ? { ctt } : {})
+          ...(params ? { params } : {})
         }
       };
     }
@@ -198,6 +207,36 @@ function getLocalIp(targetIp = config.kef.ip) {
   return '127.0.0.1';
 }
 
+function getNetworkFingerprint() {
+  const interfaces = os.networkInterfaces();
+  const entries = [];
+  for (const name of Object.keys(interfaces)) {
+    for (const iface of interfaces[name]) {
+      if (iface.family === 'IPv4' && !iface.internal) {
+        entries.push(`${name}:${iface.address}`);
+      }
+    }
+  }
+  return entries.sort().join(',');
+}
+
+function checkTcpReachable(host, port, timeoutMs = 2500) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    const socket = net.createConnection({ host, port });
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => done(true));
+    socket.once('timeout', () => done(false));
+    socket.once('error', () => done(false));
+  });
+}
+
 const localIp = getLocalIp(config.kef.ip);
 
 async function bootstrap() {
@@ -231,75 +270,240 @@ async function bootstrap() {
     autoStopOnSpeakerOff: config.receiver.autoStopOnSpeakerOff
   });
 
-  // 3. Instantiate YouTubeCastReceiver
-  const receiver = new YouTubeCastReceiver(player, {
-    app: {
-      playlistRequestHandler: new SimplePlaylistRequestHandler()
-    },
-    dial: {
-      port: config.receiver.dialPort,
-      prefix: '/ytcr'
-    },
-    device: {
-      name: config.receiver.deviceName,
-      screenName: `YouTube on ${config.receiver.deviceName}`,
-      brand: 'KEF',
-      model: 'LSX'
-    },
-    logLevel: 'INFO'
-  });
+  // 3. Receiver lifecycle management with automatic network/SSDP recovery
+  let receiver = null;
+  let pairingService = null;
+  let isShuttingDown = false;
+  let isRestarting = false;
+  let restartTimer = null;
+  let pairingRetryTimer = null;
+  let restartAttempt = 0;
+  let lastReceiverStartTime = 0;
+  let lastNetworkFingerprint = getNetworkFingerprint();
+  let lastSpeakerReachable = null;
 
-  if (Constants && Constants.RESET_PLAYER_ON_DISCONNECT_POLICIES) {
-    receiver.setResetPlayerOnDisconnectPolicy(Constants.RESET_PLAYER_ON_DISCONNECT_POLICIES.ALL_DISCONNECTED);
+  const clearTimers = () => {
+    if (restartTimer) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
+    if (pairingRetryTimer) {
+      clearTimeout(pairingRetryTimer);
+      pairingRetryTimer = null;
+    }
+  };
+
+  const stopActiveReceiver = async () => {
+    if (pairingRetryTimer) {
+      clearTimeout(pairingRetryTimer);
+      pairingRetryTimer = null;
+    }
+    if (pairingService) {
+      try {
+        pairingService.removeAllListeners();
+        pairingService.stop();
+      } catch (e) { }
+      pairingService = null;
+    }
+    if (receiver) {
+      const oldReceiver = receiver;
+      receiver = null;
+      try {
+        oldReceiver.removeAllListeners();
+        if (oldReceiver.status === Constants.STATUSES.RUNNING) {
+          await oldReceiver.stop();
+        }
+      } catch (e) { }
+    }
+  };
+
+  const scheduleReceiverRestart = (reason, immediate = false) => {
+    if (isShuttingDown || restartTimer || isRestarting) return;
+    const delayMs = immediate ? 1000 : Math.min(30000, 5000 * Math.pow(2, Math.min(restartAttempt, 3)));
+    restartAttempt += 1;
+    console.warn(`[Cast Receiver] Scheduling receiver restart in ${Math.round(delayMs / 1000)}s (reason: ${reason})...`);
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      restartReceiver(reason).catch((err) => {
+        console.error('[Cast Receiver] Restart attempt failed:', err.message);
+        scheduleReceiverRestart('retry after failed start');
+      });
+    }, delayMs);
+  };
+
+  const startReceiver = async (isRecovery = false) => {
+    // Refresh local IP in case DHCP / interface changed during a network outage
+    const currentLocalIp = getLocalIp(config.kef.ip);
+    player.setServerHost(currentLocalIp);
+
+    const newReceiver = new YouTubeCastReceiver(player, {
+      app: {
+        playlistRequestHandler: new SimplePlaylistRequestHandler()
+      },
+      dial: {
+        port: config.receiver.dialPort,
+        prefix: '/ytcr'
+      },
+      device: {
+        name: config.receiver.deviceName,
+        screenName: `YouTube on ${config.receiver.deviceName}`,
+        brand: 'KEF',
+        model: 'LSX'
+      },
+      logLevel: 'INFO'
+    });
+
+    if (Constants && Constants.RESET_PLAYER_ON_DISCONNECT_POLICIES) {
+      newReceiver.setResetPlayerOnDisconnectPolicy(Constants.RESET_PLAYER_ON_DISCONNECT_POLICIES.ALL_DISCONNECTED);
+    }
+
+    // Sender Events
+    newReceiver.on('senderConnect', (sender) => {
+      console.log(`\n[Connected] Device connected: "${sender.name}"`);
+    });
+
+    newReceiver.on('senderDisconnect', async (sender, implicit) => {
+      console.log(`\n[Disconnected] Device disconnected: "${sender.name}" (Implicit: ${implicit})`);
+      if (config.receiver.autoStopOnDisconnect) {
+        const connectedSenders = newReceiver.getConnectedSenders();
+        if (!connectedSenders || connectedSenders.length === 0) {
+          console.log('[Cast Receiver] All devices disconnected. Stopping speaker playback and stream...');
+          await player.stop().catch(() => { });
+        }
+      }
+    });
+
+    newReceiver.on('error', (err) => {
+      console.warn('[Cast Receiver] Error:', err?.message || err);
+    });
+
+    newReceiver.on('terminate', (err) => {
+      if (isShuttingDown || receiver !== newReceiver) return;
+      console.error('[Cast Receiver] Receiver terminated (likely network failure):', err?.message || err);
+      scheduleReceiverRestart('receiver terminated');
+    });
+
+    // Pairing Code Service (Link with TV code)
+    const newPairingService = newReceiver.getPairingCodeRequestService();
+    newPairingService.on('response', (code) => {
+      const formatted = code.replace(/(\d{3})(?=\d)/g, '$1 ');
+      console.log('\n' + '-'.repeat(65));
+      console.log(`  YOUTUBE TV LINK CODE : [ ${formatted} ]`);
+      console.log('  In YouTube Music App: Tap Cast -> "Link with TV code"');
+      console.log('  Enter this code to link your speakers permanently!');
+      console.log('-'.repeat(65) + '\n');
+    });
+
+    newPairingService.on('error', (err) => {
+      console.warn('[Pairing Code Service] Error:', err.message);
+      if (!isShuttingDown && receiver === newReceiver && newReceiver.status === Constants.STATUSES.RUNNING) {
+        if (pairingRetryTimer) clearTimeout(pairingRetryTimer);
+        pairingRetryTimer = setTimeout(() => {
+          pairingRetryTimer = null;
+          if (!isShuttingDown && receiver === newReceiver && newReceiver.status === Constants.STATUSES.RUNNING) {
+            console.log('[Pairing Code Service] Retrying pairing code service...');
+            newPairingService.start();
+          }
+        }, 30000);
+      }
+    });
+
+    receiver = newReceiver;
+    pairingService = newPairingService;
+
+    await newReceiver.start();
+    newPairingService.start();
+    restartAttempt = 0;
+    lastReceiverStartTime = Date.now();
+    lastNetworkFingerprint = getNetworkFingerprint();
+
+    if (isRecovery) {
+      console.log(`[Cast Receiver] Recovered and re-broadcasting "${config.receiver.deviceName}" on ${currentLocalIp} (DIAL port ${config.receiver.dialPort})!`);
+    } else {
+      console.log(`[Cast Receiver] Broadcasting "${config.receiver.deviceName}" on local network!`);
+      console.log('   Open YouTube Music on your phone or PC and tap the Cast button.\n');
+    }
+  };
+
+  const restartReceiver = async (reason) => {
+    if (isShuttingDown || isRestarting) return;
+    isRestarting = true;
+    try {
+      console.log(`[Cast Receiver] Restarting receiver (${reason})...`);
+      await stopActiveReceiver();
+      // Give OS a brief moment to release DIAL TCP/SSDP sockets cleanly
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      await startReceiver(true);
+    } catch (err) {
+      console.error(`[Cast Receiver] Failed to restart receiver (${reason}):`, err.message);
+      await stopActiveReceiver();
+      throw err;
+    } finally {
+      isRestarting = false;
+    }
+  };
+
+  // Initial start (retry automatically if network is not ready yet at container boot)
+  try {
+    await startReceiver(false);
+  } catch (err) {
+    console.error('[Receiver Error] Initial start failed, will keep retrying:', err.message);
+    scheduleReceiverRestart('initial start failed');
   }
 
-  // 4. Sender Events
-  receiver.on('senderConnect', (sender) => {
-    console.log(`\n[Connected] Device connected: "${sender.name}"`);
-  });
+  // 4. Network & SSDP Discovery Watchdog
+  // Handles two silent failure modes in peer-ssdp/peer-dial:
+  // (a) Interface / IP changes or router/LAN drops that lose IGMP multicast membership (239.255.255.250)
+  // (b) SSDP max-age=1800 expiry without periodic ssdp:alive re-announcements
+  const SSDP_IDLE_REFRESH_MS = 20 * 60 * 1000; // 20 minutes (< 30 min SSDP max-age)
+  const watchdogTimer = setInterval(async () => {
+    if (isShuttingDown || isRestarting || restartTimer) return;
 
-  receiver.on('senderDisconnect', async (sender, implicit) => {
-    console.log(`\n[Disconnected] Device disconnected: "${sender.name}" (Implicit: ${implicit})`);
-    if (config.receiver.autoStopOnDisconnect) {
-      const connectedSenders = receiver.getConnectedSenders();
-      if (!connectedSenders || connectedSenders.length === 0) {
-        console.log('[Cast Receiver] All devices disconnected. Stopping speaker playback and stream...');
-        await player.stop().catch(() => { });
+    // 1. If receiver is not running, recover it
+    if (!receiver || receiver.status !== Constants.STATUSES.RUNNING) {
+      scheduleReceiverRestart('receiver not running');
+      return;
+    }
+
+    const connectedSenders = receiver.getConnectedSenders() || [];
+    const isIdle = connectedSenders.length === 0 && !player.isPlaying;
+
+    // 2. Detect network interface / IP changes
+    const currentFingerprint = getNetworkFingerprint();
+    if (currentFingerprint !== lastNetworkFingerprint) {
+      console.warn(`[Network Watchdog] Network interfaces changed ("${lastNetworkFingerprint}" -> "${currentFingerprint}")`);
+      lastNetworkFingerprint = currentFingerprint;
+      if (currentFingerprint.length > 0) {
+        scheduleReceiverRestart('network interface change', true);
+        return;
       }
     }
-  });
 
-  // 5. Pairing Code Service (Link with TV code)
-  const pairingService = receiver.getPairingCodeRequestService();
-  pairingService.on('response', (code) => {
-    const formatted = code.replace(/(\d{3})(?=\d)/g, '$1 ');
-    console.log('\n' + '-'.repeat(65));
-    console.log(`  YOUTUBE TV LINK CODE : [ ${formatted} ]`);
-    console.log('  In YouTube Music App: Tap Cast -> "Link with TV code"');
-    console.log('  Enter this code to link your speakers permanently!');
-    console.log('-'.repeat(65) + '\n');
-  });
+    // 3. When idle, monitor LAN/speaker reachability and periodically refresh SSDP/DIAL
+    if (isIdle) {
+      const speakerReachable = await checkTcpReachable(config.kef.ip, config.kef.port, 2500);
+      if (lastSpeakerReachable === false && speakerReachable === true) {
+        lastSpeakerReachable = true;
+        console.log('[Network Watchdog] LAN / KEF speaker connectivity restored. Refreshing DIAL/SSDP discovery...');
+        scheduleReceiverRestart('LAN/speaker connectivity restored', true);
+        return;
+      }
+      lastSpeakerReachable = speakerReachable;
 
-  pairingService.on('error', (err) => {
-    console.warn('[Pairing Code Service] Error:', err.message);
-  });
-
-  // 6. Start Receiver & Pairing Service
-  try {
-    await receiver.start();
-    pairingService.start();
-    console.log(`[Cast Receiver] Broadcasting "${config.receiver.deviceName}" on local network!`);
-    console.log('   Open YouTube Music on your phone or PC and tap the Cast button.\n');
-  } catch (err) {
-    console.error('[Receiver Error] Failed to start:', err);
-    process.exit(1);
-  }
+      if (lastReceiverStartTime > 0 && Date.now() - lastReceiverStartTime >= SSDP_IDLE_REFRESH_MS) {
+        console.log('[Network Watchdog] Periodic idle SSDP/DIAL refresh to maintain Cast discovery...');
+        scheduleReceiverRestart('periodic SSDP refresh', true);
+      }
+    }
+  }, 15000);
 
   // Graceful shutdown
   const shutdown = async () => {
+    isShuttingDown = true;
     console.log('\nShutting down KEF Cast Bridge...');
-    pairingService.stop();
-    await receiver.stop().catch(() => { });
+    clearInterval(watchdogTimer);
+    clearTimers();
+    await stopActiveReceiver();
     streamServer.stop();
     await player.doStop().catch(() => { });
     console.log('Goodbye!');
