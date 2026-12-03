@@ -11,6 +11,17 @@ class KefUpnpClient {
     }
     this.ip = ip;
     this.port = port;
+    this.agent = new http.Agent({
+      keepAlive: true,
+      maxSockets: 2,
+      keepAliveMsecs: 10000
+    });
+  }
+
+  destroy() {
+    if (this.agent) {
+      this.agent.destroy();
+    }
   }
 
   async sendSoap(servicePath, serviceType, action, args = {}, retries = 1) {
@@ -55,6 +66,7 @@ class KefUpnpClient {
         path: servicePath,
         method: 'POST',
         headers,
+        agent: this.agent,
         timeout: 6000
       }, (res) => {
         let data = '';
@@ -296,13 +308,15 @@ class KefUpnpClient {
 
   // --- DIDL-Lite Metadata Generator ---
 
-  createDIDL(title, artist = '', album = '', artUrl = '', mediaUrl = '') {
+  createDIDL(title, artist = '', album = '', artUrl = '', mediaUrl = '', mimeType = 'audio/mp4', duration = 0) {
     const escapeXml = (s) => String(s || '')
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&apos;');
+
+    const durationAttr = duration > 0 ? ` duration="${this.formatTime(duration)}"` : '';
 
     return `<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
   <item id="1" parentID="0" restricted="1">
@@ -311,7 +325,7 @@ class KefUpnpClient {
     ${album ? `<upnp:album>${escapeXml(album)}</upnp:album>` : ''}
     <upnp:class>object.item.audioItem.musicTrack</upnp:class>
     ${artUrl ? `<upnp:albumArtURI>${escapeXml(artUrl)}</upnp:albumArtURI>` : ''}
-    ${mediaUrl ? `<res protocolInfo="http-get:*:audio/mpeg:*">${escapeXml(mediaUrl)}</res>` : ''}
+    ${mediaUrl ? `<res protocolInfo="http-get:*:${escapeXml(mimeType)}:*"${durationAttr}>${escapeXml(mediaUrl)}</res>` : ''}
   </item>
 </DIDL-Lite>`;
   }

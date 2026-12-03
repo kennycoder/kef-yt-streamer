@@ -11,8 +11,8 @@ RUN apk add --no-cache \
     bash \
     && rm -rf /var/cache/apk/*
 
-# Install the latest yt-dlp
-RUN pip3 install --no-cache-dir --break-system-packages yt-dlp
+# Install the latest yt-dlp with default extras (includes yt-dlp-ejs for JS challenge solving via Node 22)
+RUN pip3 install --no-cache-dir --break-system-packages "yt-dlp[default]"
 
 # Set working directory
 WORKDIR /app
@@ -36,7 +36,8 @@ EXPOSE 8098/tcp 8099/tcp 1900/udp
 ENV NODE_ENV=production \
     DATA_DIR=/app/data \
     YTDLP_PATH=yt-dlp \
-    FFMPEG_PATH=ffmpeg
+    FFMPEG_PATH=ffmpeg \
+    PYTHON_PATH=python3
 
 # Start bridge server
 CMD ["node", "src/index.js"]

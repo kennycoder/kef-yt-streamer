@@ -36,6 +36,9 @@ class KefPlayer extends Player {
     this.hasSyncedPlaybackState = false;
     this.lastStateSyncTime = 0;
     this.isAdvancing = false;
+    this.currentStreamSupportsRange = false;
+    this.isNativePaused = false;
+    this.prefetchTimer = null;
 
     if (this.streamServer) {
       this.streamServer.on('metadata', ({ videoId, meta }) => {
@@ -55,6 +58,45 @@ class KefPlayer extends Player {
         }
       });
     }
+
+    if (this.queue && typeof this.queue.on === 'function') {
+      const onQueueChanged = () => {
+        if (this.isPlaying) {
+          this.scheduleNextTrackPrefetch(1500);
+        }
+      };
+      this.queue.on('playlistUpdated', onQueueChanged);
+      this.queue.on('playlistSet', onQueueChanged);
+      this.queue.on('playlistAdded', onQueueChanged);
+      this.queue.on('videoAdded', onQueueChanged);
+      this.queue.on('videoSelected', onQueueChanged);
+    }
+  }
+
+  scheduleNextTrackPrefetch(delayMs = 2000) {
+    if (!this.streamServer) return;
+    if (this.prefetchTimer) {
+      clearTimeout(this.prefetchTimer);
+      this.prefetchTimer = null;
+    }
+    this.prefetchTimer = setTimeout(() => {
+      this.prefetchTimer = null;
+      try {
+        const nextVideo = this.queue && typeof this.queue.getState === 'function'
+          ? this.queue.getState()?.next
+          : null;
+        if (nextVideo && nextVideo.id && (!this.currentVideo || nextVideo.id !== this.currentVideo.id)) {
+          this.streamServer.prefetchVideoMeta(nextVideo.id);
+        }
+      } catch (e) { }
+    }, delayMs);
+  }
+
+  clearPrefetchTimer() {
+    if (this.prefetchTimer) {
+      clearTimeout(this.prefetchTimer);
+      this.prefetchTimer = null;
+    }
   }
 
   setServerHost(host) {
@@ -63,10 +105,13 @@ class KefPlayer extends Player {
 
   async doPlay(video, position = 0) {
     const sessionId = ++this.playSessionId;
+    const loadStartTime = Date.now();
     try {
       // 1. Immediately stop any active polling to prevent false "speaker stopped" during seek/load
       this.stopPolling();
+      this.clearPrefetchTimer();
       this.isPlaying = false;
+      this.isNativePaused = false;
       this.isAdvancing = false;
       this.hasSyncedPlaybackState = false;
       this.lastStateSyncTime = 0;
@@ -84,7 +129,8 @@ class KefPlayer extends Player {
 
       console.log(`\n[KEF Player] Loading track: https://youtube.com/watch?v=${video.id} (Start position: ${position}s)`);
 
-      // 1. Fetch track metadata
+      // 1. Fetch track metadata (instant if prefetched/cached)
+      const metaStart = Date.now();
       let meta = null;
       if (this.streamServer) {
         meta = await this.streamServer.fetchVideoMeta(video.id).catch((err) => {
@@ -92,6 +138,7 @@ class KefPlayer extends Player {
           return null;
         });
       }
+      const metaMs = Date.now() - metaStart;
 
       if (sessionId !== this.playSessionId) {
         return false;
@@ -105,14 +152,23 @@ class KefPlayer extends Player {
       this.currentPosition = position;
       this.streamStartPosition = position;
 
-      console.log(`[KEF Player] Now Playing: "${title}" by "${artist}" [${this.formatDuration(this.currentDuration)}]`);
+      const streamInfo = this.streamServer
+        ? this.streamServer.getStreamInfo(meta, position)
+        : { mode: 'm4a-passthrough', ext: 'm4a', mimeType: 'audio/mp4', supportsRange: true };
+      this.currentStreamSupportsRange = Boolean(streamInfo.supportsRange);
+
+      console.log(
+        `[KEF Player] Now Playing: "${title}" by "${artist}" [${this.formatDuration(this.currentDuration)}] ` +
+        `(${streamInfo.mode}${meta && meta.abr ? `, ${meta.abr}kbps` : ''})`
+      );
 
       // 2. Build local stream URL and DIDL-Lite metadata
-      const streamUrl = `http://${this.serverHost}:${this.streamPort}/stream/${video.id}.mp3${position > 0 ? `?pos=${position}` : ''}`;
+      const streamUrl = `http://${this.serverHost}:${this.streamPort}/stream/${video.id}.${streamInfo.ext}${position > 0 ? `?pos=${position}` : ''}`;
       console.log(`[KEF Player] Audio Stream URL: ${streamUrl}`);
-      const didl = this.kef.createDIDL(title, artist, album, thumbnail, streamUrl);
+      const didl = this.kef.createDIDL(title, artist, album, thumbnail, streamUrl, streamInfo.mimeType, this.currentDuration);
 
       // 3. Send UPnP commands to KEF LSX
+      const upnpStart = Date.now();
       await this.kef.setAVTransportURI(streamUrl, didl);
       if (sessionId !== this.playSessionId) {
         return false;
@@ -133,6 +189,10 @@ class KefPlayer extends Player {
         return false;
       }
 
+      const totalMs = Date.now() - loadStartTime;
+      const upnpAndBufferMs = Date.now() - upnpStart;
+      console.log(`[KEF Player] Ready in ${totalMs}ms (meta: ${metaMs}ms, upnp+buffer: ${upnpAndBufferMs}ms)`);
+
       // If metadata fetch failed earlier, pick up cached metadata that StreamServer may have fetched
       if (this.currentDuration === 0 && this.streamServer) {
         const cached = this.streamServer.getCachedMeta(video.id);
@@ -145,6 +205,7 @@ class KefPlayer extends Player {
       this.playbackStartTime = Date.now();
       this.lastStateSyncTime = Date.now();
       this.startPolling();
+      this.scheduleNextTrackPrefetch(2000);
 
       return true;
     } catch (err) {
@@ -182,7 +243,7 @@ class KefPlayer extends Player {
           return true;
         }
       } catch (e) { }
-      await new Promise(resolve => setTimeout(resolve, 250));
+      await new Promise(resolve => setTimeout(resolve, 150));
     }
 
     return true;
@@ -193,9 +254,10 @@ class KefPlayer extends Player {
     try {
       console.log('[KEF Player] Pausing playback...');
       this.isPlaying = false;
+      this.isNativePaused = false;
       this.stopPolling();
 
-      // Pause speaker playback (kef.pause automatically falls back to stop for live/chunked streams)
+      // Pause speaker playback (kef.pause automatically falls back to stop for non-seekable streams)
       try {
         await this.kef.pause();
       } catch (err) {
@@ -203,7 +265,16 @@ class KefPlayer extends Player {
         await this.kef.stop().catch(() => { });
       }
 
-      // Stop active transcoding and network stream
+      // When streaming seekable M4A passthrough, keep speaker paused natively for instant resume
+      if (this.currentStreamSupportsRange) {
+        const info = await this.kef.getTransportInfo().catch(() => null);
+        if (info && info.state === 'PAUSED_PLAYBACK') {
+          this.isNativePaused = true;
+          return true;
+        }
+      }
+
+      // Fallback: stop active stream when speaker cannot hold native pause
       if (this.streamServer) {
         this.streamServer.stopStream();
         this.streamServer.resetStreamEnded();
@@ -219,6 +290,20 @@ class KefPlayer extends Player {
   async doResume() {
     try {
       console.log(`[KEF Player] Resuming playback from ${this.currentPosition}s...`);
+      if (this.isNativePaused && this.currentStreamSupportsRange) {
+        try {
+          await this.kef.play();
+          this.isNativePaused = false;
+          this.isPlaying = true;
+          this.playbackStartTime = Date.now() - ((this.currentPosition - this.streamStartPosition) * 1000);
+          this.lastStateSyncTime = Date.now();
+          this.startPolling();
+          return true;
+        } catch (nativeErr) {
+          console.warn('[KEF Player] Native resume failed, restarting stream:', nativeErr.message);
+          this.isNativePaused = false;
+        }
+      }
       if (this.currentVideo) {
         return await this.doPlay(this.currentVideo, this.currentPosition);
       }
@@ -236,12 +321,15 @@ class KefPlayer extends Player {
     try {
       console.log('[KEF Player] Stopping playback...');
       this.stopPolling();
+      this.clearPrefetchTimer();
       await this.kef.stop().catch(() => { });
       if (this.streamServer) {
         this.streamServer.stopStream();
         this.streamServer.resetStreamEnded();
       }
       this.isPlaying = false;
+      this.isNativePaused = false;
+      this.currentStreamSupportsRange = false;
       this.isAdvancing = false;
       this.hasSyncedPlaybackState = false;
       this.currentDuration = 0;
@@ -258,6 +346,23 @@ class KefPlayer extends Player {
   async doSeek(position) {
     try {
       console.log(`[KEF Player] Seeking to ${position}s...`);
+      // Try native UPnP Seek first when streaming seekable M4A passthrough
+      if ((this.isPlaying || this.isNativePaused) && this.currentStreamSupportsRange && this.currentVideo) {
+        try {
+          await this.kef.seek(position);
+          this.currentPosition = position;
+          this.streamStartPosition = 0;
+          this.playbackStartTime = Date.now() - (position * 1000);
+          this.lastStateSyncTime = Date.now();
+          if (this.streamServer) {
+            this.streamServer.resetStreamEnded();
+          }
+          return true;
+        } catch (nativeErr) {
+          console.warn(`[KEF Player] Native seek failed (${nativeErr.message}), falling back to stream seek...`);
+        }
+      }
+
       this.currentPosition = position;
       this.streamStartPosition = position;
       this.playbackStartTime = Date.now();

@@ -17,7 +17,7 @@ A lightweight Cast Receiver bridge that lets you cast songs, albums, and playlis
 - **Smart Two-Way Playback Synchronization**:
   - **Speaker Power / State Feedback**: Automatically detects when speakers are powered off, put in standby, paused via remote, or switched to another input, and notifies your phone to stop playback while terminating server audio streams.
   - **Device Switch / Disconnect Teardown**: Automatically stops speaker playback and kills server stream processes when you disconnect or switch casting to another device.
-- **High-Fidelity Audio**: Direct 320kbps MP3 / AAC audio pipeline using `yt-dlp` and `ffmpeg`.
+- **High-Fidelity Zero-Transcode Audio**: Direct M4A/AAC HTTP passthrough with `Range` support (zero CPU transcoding, native KEF pause/seek, up to **256kbps AAC** with YouTube Premium cookies), plus a persistent `yt-dlp` worker and next-track queue prefetching for fast transitions.
 - **Synology NAS / Docker Ready**: Runs as an always-on background container on Synology Container Manager with `host` networking for SSDP and DLNA.
 
 ---
@@ -111,10 +111,10 @@ You can configure the speaker IP and options in `config.json` or via environment
     "autoStopOnDisconnect": true
   },
   "audio": {
-    "format": "mp3",
-    "bitrate": "320k",
     "ytdlpPath": "yt-dlp",
-    "ffmpegPath": "ffmpeg"
+    "ffmpegPath": "ffmpeg",
+    "pythonPath": "python3",
+    "cookiesFile": ""
   }
 }
 ```
@@ -128,6 +128,24 @@ You can configure the speaker IP and options in `config.json` or via environment
 - `HOST_IP`: Host LAN IP (default: `auto`)
 - `AUTO_STOP_ON_SPEAKER_OFF`: Auto-stop and notify phone when speaker turns off / pauses / switches input (default: `true`)
 - `AUTO_STOP_ON_DISCONNECT`: Auto-stop speaker playback and server stream when phone disconnects / switches device (default: `true`)
+- `COOKIES_FILE`: Optional path to a Netscape-format YouTube `cookies.txt` file (auto-detected if placed at `./data/cookies.txt`)
+
+---
+
+## Using YouTube / YouTube Music Premium (256kbps AAC)
+
+Without cookies, YouTube serves `128kbps` AAC (`itag 140`). If you have a **YouTube / YouTube Music Premium** subscription, exporting your cookies unlocks **256kbps AAC-LC (`itag 141`)** — streamed losslessly to your KEF LSX without re-encoding.
+
+### How to export `cookies.txt` safely
+1. Open a **private / incognito** browser window (this prevents your regular browsing session from rotating and invalidating the exported cookies).
+2. Log in to [https://music.youtube.com](https://music.youtube.com) with your Premium account.
+3. Export cookies for `youtube.com` / `music.youtube.com` in Netscape format using a browser extension such as **"Get cookies.txt LOCALLY"** (Chrome/Edge) or **"cookies.txt"** (Firefox).
+4. **Close the incognito window immediately** without logging out.
+5. Save the file as `./data/cookies.txt` (which is already mounted to `/app/data/cookies.txt` in `compose.yaml`) and restrict permissions (`chmod 600 ./data/cookies.txt`).
+6. Restart the container (`docker compose restart`) and verify the startup log shows:
+   ```text
+   YouTube Cookies  : /app/data/cookies.txt (Premium 256kbps AAC)
+   ```
 
 ---
 

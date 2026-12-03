@@ -113,7 +113,9 @@ let config = {
   },
   audio: {
     ytdlpPath: 'yt-dlp',
-    ffmpegPath: 'ffmpeg'
+    ffmpegPath: 'ffmpeg',
+    pythonPath: 'python3',
+    cookiesFile: ''
   }
 };
 
@@ -147,6 +149,17 @@ if (process.env.AUTO_STOP_ON_DISCONNECT !== undefined) {
 }
 if (process.env.YTDLP_PATH) config.audio.ytdlpPath = process.env.YTDLP_PATH;
 if (process.env.FFMPEG_PATH) config.audio.ffmpegPath = process.env.FFMPEG_PATH;
+if (process.env.PYTHON_PATH) config.audio.pythonPath = process.env.PYTHON_PATH;
+if (process.env.COOKIES_FILE) config.audio.cookiesFile = process.env.COOKIES_FILE;
+
+// Auto-detect cookies.txt in DATA_DIR or ./data if not explicitly configured
+if (!config.audio.cookiesFile) {
+  const dataDir = process.env.DATA_DIR || path.join(process.cwd(), 'data');
+  const defaultCookiesPath = path.join(dataDir, 'cookies.txt');
+  if (fs.existsSync(defaultCookiesPath)) {
+    config.audio.cookiesFile = defaultCookiesPath;
+  }
+}
 
 // Check if speaker IP is set
 if (!config.kef || !config.kef.ip) {
@@ -249,13 +262,18 @@ async function bootstrap() {
   console.log(` DIAL Discovery   : Port ${config.receiver.dialPort}`);
   console.log(` Auto-Stop (Off)  : ${config.receiver.autoStopOnSpeakerOff ? 'Enabled' : 'Disabled'}`);
   console.log(` Auto-Stop (Disc) : ${config.receiver.autoStopOnDisconnect ? 'Enabled' : 'Disabled'}`);
+  const cookiesActive = Boolean(config.audio.cookiesFile && fs.existsSync(config.audio.cookiesFile));
+  console.log(` Audio Pipeline   : Lossless AAC/ADTS Remux (zero-reencode, 256k AAC fallback)`);
+  console.log(` YouTube Cookies  : ${cookiesActive ? `${config.audio.cookiesFile} (Premium 256kbps AAC)` : 'None (mount data/cookies.txt for Premium 256kbps AAC)'}`);
   console.log('='.repeat(65));
 
   // 1. Start HTTP Audio Stream Server
   const streamServer = new StreamServer({
     port: config.receiver.streamPort,
     ytdlpPath: config.audio?.ytdlpPath || 'yt-dlp',
-    ffmpegPath: config.audio?.ffmpegPath || 'ffmpeg'
+    ffmpegPath: config.audio?.ffmpegPath || 'ffmpeg',
+    pythonPath: config.audio?.pythonPath || 'python3',
+    cookiesFile: cookiesActive ? config.audio.cookiesFile : ''
   });
   await streamServer.start();
   console.log(`[Audio Streamer] Ready on port ${config.receiver.streamPort}`);
@@ -506,6 +524,9 @@ async function bootstrap() {
     await stopActiveReceiver();
     streamServer.stop();
     await player.doStop().catch(() => { });
+    if (player.kef && typeof player.kef.destroy === 'function') {
+      player.kef.destroy();
+    }
     console.log('Goodbye!');
     process.exit(0);
   };

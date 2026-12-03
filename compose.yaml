@@ -19,6 +19,8 @@ services:
       - AUTO_STOP_ON_SPEAKER_OFF=true
       - AUTO_STOP_ON_DISCONNECT=true
       - DATA_DIR=/app/data
+      # Optional: drop cookies.txt into ./data/cookies.txt (auto-detected) or set COOKIES_FILE explicitly
+      # - COOKIES_FILE=/app/data/cookies.txt
     volumes:
       - ./config.json:/app/config.json
       - ./data:/app/data

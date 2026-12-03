@@ -12,9 +12,9 @@
     "autoStopOnDisconnect": true
   },
   "audio": {
-    "format": "mp3",
-    "bitrate": "320k",
     "ytdlpPath": "yt-dlp",
-    "ffmpegPath": "ffmpeg"
+    "ffmpegPath": "ffmpeg",
+    "pythonPath": "python3",
+    "cookiesFile": ""
   }
 }
