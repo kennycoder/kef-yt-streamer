@@ -11,13 +11,14 @@ RUN apk add --no-cache \
     bash \
     && rm -rf /var/cache/apk/*
 
-# Install the latest yt-dlp with default extras (includes yt-dlp-ejs for JS challenge solving via Node 22)
-RUN pip3 install --no-cache-dir --break-system-packages "yt-dlp[default]"
-
 # Set working directory
 WORKDIR /app
 
-# Copy dependency files
+# Install Python dependencies (yt-dlp[default] includes yt-dlp-ejs for JS challenge solving via Node 22)
+COPY requirements.txt ./
+RUN pip3 install --no-cache-dir --break-system-packages -r requirements.txt
+
+# Copy Node dependency files
 COPY package*.json ./
 
 # Install production dependencies

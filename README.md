@@ -151,17 +151,21 @@ Without cookies, YouTube serves `128kbps` AAC (`itag 140`). If you have a **YouT
 
 ## Running Locally on your machine
 
-- **Using NPM**:
-  ```bash
-  npm start
-  ```
-- **Using Linux / Mac Shell Script**:
+**Prerequisites**: Node.js 22+, Python 3, and FFmpeg.
+
+- **Using Linux / Mac Shell Script** *(automatically creates `.venv` and installs `requirements.txt` & `node_modules` if needed)*:
   ```bash
   ./scripts/start.sh
   ```
-- **Using Windows Batch Script**:
+- **Using Windows Batch Script** *(automatically creates `.venv` and installs `requirements.txt` & `node_modules` if needed)*:
   ```cmd
   scripts\start.bat
+  ```
+- **Using NPM manually**:
+  ```bash
+  npm install
+  pip install -r requirements.txt
+  npm start
   ```
 - **Using Docker Locally**:
   ```bash
